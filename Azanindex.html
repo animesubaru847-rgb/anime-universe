@@ -1,0 +1,504 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#080d19">
+  <title>Virtual Violin 2.0</title>
+
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: #080d19;
+      color: #fff;
+      font-family: Arial, sans-serif;
+      text-align: center;
+    }
+    header {
+      padding: 22px 12px;
+      background: #111b30;
+    }
+    h1 { color: #70c7ff; margin: 0; font-size: clamp(25px, 6vw, 36px); }
+    header p { color: #b9c9df; margin-bottom: 0; }
+    main { width: 94%; max-width: 760px; margin: 18px auto; }
+    .panel {
+      background: #121d31;
+      padding: 16px;
+      border-radius: 15px;
+      margin-bottom: 15px;
+    }
+    button {
+      background: #168bdf;
+      color: white;
+      border: 0;
+      padding: 13px 20px;
+      margin: 5px;
+      border-radius: 9px;
+      font-size: 15px;
+      font-weight: bold;
+      cursor: pointer;
+    }
+    button.secondary { background: #42536d; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    #cameraCanvas {
+      width: 100%;
+      max-width: 640px;
+      display: block;
+      margin: 0 auto;
+      background: #000;
+      border-radius: 12px;
+      aspect-ratio: 4 / 3;
+    }
+    #video { display: none; }
+    .status { color: #75e6b0; font-size: 14px; margin: 12px; overflow-wrap: anywhere; }
+    .note { font-size: 32px; color: #73caff; font-weight: bold; margin: 10px; }
+    .info { color: #c4d0e0; line-height: 1.7; font-size: 14px; }
+    .warning {
+      color: #ffd27a;
+      background: #302817;
+      border-radius: 10px;
+      padding: 12px;
+      line-height: 1.5;
+      font-size: 13px;
+    }
+    footer { color: #8293aa; padding: 20px; font-size: 13px; }
+  </style>
+</head>
+
+<body>
+<header>
+  <h1>🎻 Virtual Violin 2.0</h1>
+  <p>Camera-based musical instrument</p>
+</header>
+
+<main>
+  <section class="panel">
+    <h3>Camera Control</h3>
+    <button id="startBtn">Start Violin</button>
+    <button id="stopBtn" class="secondary" disabled>Stop Camera</button>
+    <p id="status" class="status" role="status">Camera not started</p>
+    <p class="warning">
+      Camera access works on HTTPS websites or localhost. It will usually be blocked
+      when this file is opened directly from a phone using a content:// address.
+    </p>
+  </section>
+
+  <section class="panel">
+    <h3>Hand Tracking</h3>
+    <video id="video" playsinline muted></video>
+    <canvas id="cameraCanvas" width="640" height="480"></canvas>
+    <p class="info">
+      Keep both hands visible.<br>
+      Hand on the left side of the mirrored preview: choose a note.<br>
+      Hand on the right side: pinch thumb and index finger, then move horizontally to bow.
+    </p>
+  </section>
+
+  <section class="panel">
+    <h3>Current Musical Note</h3>
+    <div id="currentNote" class="note">D4</div>
+    <p id="fingerCount" class="info">Fingers raised: 0</p>
+    <p id="bowStatus" class="status">Bow: Waiting</p>
+    <p id="volumeText" class="info">Bow intensity: 0%</p>
+  </section>
+
+  <section class="panel">
+    <h3>Musical Note Guide</h3>
+    <p class="info">
+      0 fingers = D4<br>
+      1 finger = E4<br>
+      2 fingers = F#4<br>
+      3 fingers = G4<br>
+      4 fingers = A4
+    </p>
+    <p class="info">Pinch the thumb and index finger of your bow hand. Move that hand left and right to produce sound.</p>
+  </section>
+</main>
+
+<footer>Virtual Violin 2.0 | MediaPipe Hands</footer>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+
+<script>
+"use strict";
+
+const video = document.getElementById("video");
+const canvas = document.getElementById("cameraCanvas");
+const ctx = canvas.getContext("2d");
+
+const startBtn = document.getElementById("startBtn");
+const stopBtn = document.getElementById("stopBtn");
+const statusText = document.getElementById("status");
+const currentNote = document.getElementById("currentNote");
+const fingerCountText = document.getElementById("fingerCount");
+const bowStatus = document.getElementById("bowStatus");
+const volumeText = document.getElementById("volumeText");
+
+const notes = [
+  { name: "D4", frequency: 293.66 },
+  { name: "E4", frequency: 329.63 },
+  { name: "F#4", frequency: 369.99 },
+  { name: "G4", frequency: 392.00 },
+  { name: "A4", frequency: 440.00 }
+];
+
+let stream = null;
+let hands = null;
+let running = false;
+let processingFrame = false;
+let animationFrameId = null;
+
+let audioContext = null;
+let oscillator1 = null;
+let oscillator2 = null;
+let filterNode = null;
+let voiceGain = null;
+let masterGain = null;
+let audioReady = false;
+
+let previousBowX = null;
+let smoothedMovement = 0;
+let lastNoteIndex = -1;
+
+function setStatus(message, isError = false) {
+  statusText.textContent = message;
+  statusText.style.color = isError ? "#ff9b9b" : "#75e6b0";
+}
+
+function setupAudio() {
+  if (audioReady) return;
+
+  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+  if (!AudioContextClass) {
+    throw new Error("This browser does not support Web Audio.");
+  }
+
+  audioContext = new AudioContextClass();
+
+  oscillator1 = audioContext.createOscillator();
+  oscillator2 = audioContext.createOscillator();
+  filterNode = audioContext.createBiquadFilter();
+  voiceGain = audioContext.createGain();
+  masterGain = audioContext.createGain();
+
+  oscillator1.type = "sawtooth";
+  oscillator2.type = "triangle";
+  filterNode.type = "lowpass";
+  filterNode.frequency.value = 1800;
+  filterNode.Q.value = 0.7;
+
+  voiceGain.gain.value = 0;
+  masterGain.gain.value = 0.28;
+
+  oscillator1.connect(filterNode);
+  oscillator2.connect(filterNode);
+  filterNode.connect(voiceGain);
+  voiceGain.connect(masterGain);
+  masterGain.connect(audioContext.destination);
+
+  oscillator1.start();
+  oscillator2.start();
+  audioReady = true;
+}
+
+function selectNote(index) {
+  if (!audioReady) return;
+  const note = notes[index];
+  const now = audioContext.currentTime;
+
+  oscillator1.frequency.setTargetAtTime(note.frequency, now, 0.035);
+  oscillator2.frequency.setTargetAtTime(note.frequency * 2, now, 0.035);
+  currentNote.textContent = note.name;
+}
+
+function playNote(index, volume) {
+  if (!audioReady) return;
+
+  if (index !== lastNoteIndex) {
+    selectNote(index);
+    lastNoteIndex = index;
+  }
+
+  const now = audioContext.currentTime;
+  voiceGain.gain.setTargetAtTime(volume, now, 0.035);
+}
+
+function silence() {
+  if (!audioReady || !audioContext) return;
+  voiceGain.gain.setTargetAtTime(0, audioContext.currentTime, 0.045);
+  volumeText.textContent = "Bow intensity: 0%";
+}
+
+function countRaisedFingers(landmarks) {
+  // Four fingers. This simple method works best when the palm faces the camera
+  // and the fingers point generally upward.
+  const fingerPairs = [
+    [8, 6],   // index
+    [12, 10], // middle
+    [16, 14], // ring
+    [20, 18]  // little
+  ];
+
+  let count = 0;
+  for (const [tip, joint] of fingerPairs) {
+    if (landmarks[tip].y < landmarks[joint].y) count++;
+  }
+  return count;
+}
+
+function landmarkDistance(a, b) {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function drawHand(landmarks) {
+  // Draw a subset of connections to make tracking visible.
+  const connections = [
+    [0,1],[1,2],[2,3],[3,4],
+    [0,5],[5,6],[6,7],[7,8],
+    [5,9],[9,10],[10,11],[11,12],
+    [9,13],[13,14],[14,15],[15,16],
+    [13,17],[17,18],[18,19],[19,20],
+    [0,17]
+  ];
+
+  ctx.strokeStyle = "#00e5ff";
+  ctx.lineWidth = 3;
+  for (const [a, b] of connections) {
+    ctx.beginPath();
+    ctx.moveTo(landmarks[a].x * canvas.width, landmarks[a].y * canvas.height);
+    ctx.lineTo(landmarks[b].x * canvas.width, landmarks[b].y * canvas.height);
+    ctx.stroke();
+  }
+
+  ctx.fillStyle = "#ffffff";
+  for (const point of landmarks) {
+    ctx.beginPath();
+    ctx.arc(point.x * canvas.width, point.y * canvas.height, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function onResults(results) {
+  ctx.save();
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // Mirror preview so it behaves like a selfie camera.
+  ctx.translate(canvas.width, 0);
+  ctx.scale(-1, 1);
+  ctx.drawImage(results.image, 0, 0, canvas.width, canvas.height);
+
+  const detectedHands = results.multiHandLandmarks || [];
+  const handData = [];
+
+  for (const landmarks of detectedHands) {
+    drawHand(landmarks);
+    const centerX = (landmarks[0].x + landmarks[9].x) / 2;
+
+    // Convert to mirrored-screen coordinates.
+    handData.push({
+      landmarks,
+      screenX: 1 - centerX
+    });
+  }
+
+  ctx.restore();
+
+  if (handData.length < 2) {
+    silence();
+    previousBowX = null;
+    smoothedMovement = 0;
+    fingerCountText.textContent = "Fingers raised: --";
+    bowStatus.textContent = "Bow: Show both hands";
+    setStatus(handData.length === 1
+      ? "One hand detected. Show your second hand."
+      : "No hands detected. Keep both hands visible.");
+    return;
+  }
+
+  // Left-side hand selects notes; right-side hand controls the bow.
+  handData.sort((a, b) => a.screenX - b.screenX);
+  const noteHand = handData[0].landmarks;
+  const bowHand = handData[handData.length - 1].landmarks;
+
+  const fingerCount = countRaisedFingers(noteHand);
+  const noteIndex = Math.min(fingerCount, 4);
+
+  fingerCountText.textContent = "Fingers raised: " + fingerCount;
+  currentNote.textContent = notes[noteIndex].name;
+
+  // Pinch thumb and index finger to engage the bow.
+  const pinchDistance = landmarkDistance(bowHand[4], bowHand[8]);
+  const isPinching = pinchDistance < 0.075;
+
+  // Use the center of the bow hand for horizontal movement.
+  const bowX = (bowHand[0].x + bowHand[9].x) / 2;
+  let movement = 0;
+
+  if (previousBowX !== null) {
+    movement = Math.abs(bowX - previousBowX);
+  }
+  previousBowX = bowX;
+
+  // Smooth small frame-to-frame changes and ignore tracking jitter.
+  smoothedMovement = (smoothedMovement * 0.72) + (movement * 0.28);
+  const activeMovement = Math.max(0, smoothedMovement - 0.0015);
+
+  if (isPinching && activeMovement > 0.001) {
+    const intensity = Math.min(1, activeMovement / 0.018);
+    const volume = 0.035 + intensity * 0.22;
+    playNote(noteIndex, volume);
+    bowStatus.textContent = "Bow: Playing 🎵";
+    volumeText.textContent = "Bow intensity: " + Math.round(intensity * 100) + "%";
+  } else {
+    silence();
+    bowStatus.textContent = isPinching
+      ? "Bow: Move your hand horizontally"
+      : "Bow: Pinch thumb and index finger";
+  }
+
+  setStatus("Two hands detected successfully");
+}
+
+async function startViolin() {
+  if (running) return;
+
+  startBtn.disabled = true;
+  setStatus("Requesting camera permission...");
+
+  try {
+    if (!window.isSecureContext) {
+      throw new Error("Camera requires HTTPS. Open this page from its GitHub Pages HTTPS address, not content://.");
+    }
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error("Camera API is unavailable. Open this page in an updated Chrome browser over HTTPS.");
+    }
+
+    if (typeof Hands === "undefined") {
+      throw new Error("MediaPipe did not load. Check your internet connection and reload the page.");
+    }
+
+    // Audio is initialized from the Start button click to satisfy browser rules.
+    setupAudio();
+    await audioContext.resume();
+
+    // Ask Chrome for camera permission directly.
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: {
+        facingMode: "user",
+        width: { ideal: 640 },
+        height: { ideal: 480 }
+      }
+    });
+
+    video.srcObject = stream;
+    await video.play();
+
+    hands = new Hands({
+      locateFile: (file) =>
+        "https://cdn.jsdelivr.net/npm/@mediapipe/hands/" + file
+    });
+
+    hands.setOptions({
+      maxNumHands: 2,
+      modelComplexity: 1,
+      minDetectionConfidence: 0.65,
+      minTrackingConfidence: 0.60
+    });
+
+    hands.onResults(onResults);
+
+    running = true;
+    stopBtn.disabled = false;
+    previousBowX = null;
+    smoothedMovement = 0;
+    setStatus("Camera started. Show both hands.");
+
+    processVideoFrame();
+  } catch (error) {
+    console.error(error);
+    await stopViolin(false);
+
+    let message = error.message || "Unknown camera error";
+    if (error.name === "NotAllowedError" || error.name === "PermissionDeniedError") {
+      message = "Camera permission was denied. Allow Camera for Chrome in Android Settings, then try again.";
+    } else if (error.name === "NotFoundError") {
+      message = "No camera was found on this device.";
+    } else if (error.name === "NotReadableError") {
+      message = "The camera is busy. Close other camera apps and try again.";
+    }
+
+    setStatus(message, true);
+    startBtn.disabled = false;
+  }
+}
+
+async function processVideoFrame() {
+  if (!running || !hands || processingFrame) {
+    if (running) animationFrameId = requestAnimationFrame(processVideoFrame);
+    return;
+  }
+
+  if (video.readyState >= 2) {
+    processingFrame = true;
+    try {
+      await hands.send({ image: video });
+    } catch (error) {
+      console.error("Hand tracking error:", error);
+      setStatus("Hand tracking error. Try reloading the page.", true);
+    } finally {
+      processingFrame = false;
+    }
+  }
+
+  if (running) animationFrameId = requestAnimationFrame(processVideoFrame);
+}
+
+async function stopViolin(updateStatus = true) {
+  running = false;
+
+  if (animationFrameId !== null) {
+    cancelAnimationFrame(animationFrameId);
+    animationFrameId = null;
+  }
+
+  silence();
+
+  if (stream) {
+    stream.getTracks().forEach(track => track.stop());
+    stream = null;
+  }
+
+  video.pause();
+  video.srcObject = null;
+
+  if (hands) {
+    try { await hands.close(); } catch (error) { console.warn(error); }
+    hands = null;
+  }
+
+  previousBowX = null;
+  smoothedMovement = 0;
+  processingFrame = false;
+
+  stopBtn.disabled = true;
+  startBtn.disabled = false;
+
+  if (updateStatus) {
+    setStatus("Camera stopped");
+    bowStatus.textContent = "Bow: Waiting";
+    fingerCountText.textContent = "Fingers raised: 0";
+  }
+}
+
+startBtn.addEventListener("click", startViolin);
+stopBtn.addEventListener("click", () => stopViolin(true));
+
+window.addEventListener("pagehide", () => {
+  if (stream) stream.getTracks().forEach(track => track.stop());
+});
+</script>
+</body>
+</html>
